@@ -1,0 +1,24 @@
+[package]
+name = "laravel-rust-subscriptions"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-subscriptions"
+readme = "README.md"
+description = "Resilient recurring SaaS subscription entitlements, checkout reservation TTLs, outage grace periods, shared-org customer sync, and atomic multi-window account quotas for Laravel for Rust."
+keywords = ["laravel", "subscriptions", "billing", "entitlements", "rate-limit"]
+categories = ["web-programming"]
+
+[dependencies]
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["sync", "macros", "time"] }
