@@ -829,3 +829,156 @@ async fn db_concurrent_request_burst_respects_hard_cap(app: Application) -> lara
 
     Ok(())
 }
+
+#[test]
+fn security_regressions_catalog_collision_past_due_cancel_missing_checkout_and_handoff() {
+    // 1. Free plan colliding with built-in paid slugs is rejected by validate() AND cannot
+    //    overwrite free limits in PlanCatalog::from_config().
+    let mut bad_cfg = SubscriptionsConfig::default();
+    bad_cfg.free_plan = "enterprise".into();
+    assert!(bad_cfg.validate().is_err());
+    let catalog = PlanCatalog::from_config(&bad_cfg);
+    assert_eq!(
+        catalog.limits_for("enterprise"),
+        (bad_cfg.free_minute_limit, bad_cfg.free_day_limit)
+    );
+
+    // 2. past_due + cancel_at_period_end receives ZERO grace past current_period_end.
+    let mut past_due_canceling = sub("s_pd", "pro-product", "past_due", NOW - 1);
+    past_due_canceling.cancel_at_period_end = true;
+    assert_eq!(
+        subscription_phase(&past_due_canceling, 7 * DAY, NOW),
+        SubscriptionPhase::Entitled {
+            paid_until: NOW - 1,
+            grace_until: NOW - 1,
+        }
+    );
+    assert!(resolve_plan_entitlement(&[past_due_canceling], &sample_catalog(), 7 * DAY, NOW).is_none());
+
+    // 3. Missing open checkout (provider 404) is cleared once past checkout_expires_at + stale_secs.
+    let timings = StateMachineTimings::default();
+    let mut stuck_open = PlanEntitlementRecord::free("u_stuck");
+    stuck_open.checkout_id = Some("co_gone".into());
+    stuck_open.checkout_url = Some("https://polar.sh/checkout/co_gone".into());
+    stuck_open.checkout_plan = Some("pro".into());
+    stuck_open.checkout_pending_at = Some(NOW - 3 * DAY);
+    stuck_open.checkout_expires_at = Some(NOW - timings.checkout_stale_secs - 10);
+
+    let clear_patch = next_entitlement_patch(
+        Some(&stuck_open),
+        &PlanObservation::empty(),
+        &sample_catalog(),
+        &timings,
+        NOW,
+    )
+    .expect("patch produced");
+    let cleared = stuck_open.apply_patch(&clear_patch);
+    assert_eq!(cleared.checkout_id, None);
+    assert_eq!(cleared.checkout_pending_at, None);
+    assert_eq!(cleared.checkout_state(), CheckoutLifecycleState::None);
+
+    // 4. Eventual-consistency 404 on a newly created checkout subscription_id hands off cleanly
+    //    instead of dropping the checkout.
+    let mut open = PlanEntitlementRecord::free("u_ec");
+    open.checkout_id = Some("co_paid".into());
+    open.checkout_pending_at = Some(NOW - 10);
+    let obs = PlanObservation {
+        active: vec![],
+        tracked: TrackedSubscription::Missing,
+        checkout: Some(PlanCheckout {
+            id: "co_paid".into(),
+            url: "https://polar.sh/checkout/co_paid".into(),
+            status: "succeeded".into(),
+            expires_at: NOW + 600,
+            subscription_id: Some("sub_eventual".into()),
+        }),
+    };
+    let handoff_patch =
+        next_entitlement_patch(Some(&open), &obs, &sample_catalog(), &timings, NOW)
+            .expect("handoff patch");
+    let handed = open.apply_patch(&handoff_patch);
+    assert_eq!(handed.subscription_id.as_deref(), Some("sub_eventual"));
+    assert_eq!(handed.checkout_id, None);
+}
+
+#[laravel::test(app = create)]
+async fn db_security_regressions_out_of_order_limits_overflow_dates_and_late_checkout_callbacks(
+    app: Application,
+) -> laravel::Result<()> {
+    let svc = app.resolve::<SubscriptionService>().await;
+
+    // 1. Out-of-order timestamps NEVER move window_start backwards or reset rate-limit counters.
+    svc.consume_window("u_skew", "skew", 60, 2, 120).await.unwrap();
+    svc.consume_window("u_skew", "skew", 60, 2, 119).await.unwrap();
+    let err = svc
+        .consume_window("u_skew", "skew", 60, 2, 120)
+        .await
+        .expect_err("3rd request must be rejected despite interleaved older timestamp");
+    assert!(matches!(err, SubscriptionsError::RateLimitExceeded { limit: 2, .. }));
+
+    // 2. Invalid calendar dates are rejected; valid leap day succeeds; i64 overflow is rejected.
+    assert!(matches!(
+        svc.record_daily_usage_for_date("u_date", "2026-02-30", 1, 1)
+            .await
+            .unwrap_err(),
+        SubscriptionsError::InvalidInput(_)
+    ));
+    assert!(matches!(
+        svc.record_daily_usage_for_date("u_date", "2026-99-99", 1, 1)
+            .await
+            .unwrap_err(),
+        SubscriptionsError::InvalidInput(_)
+    ));
+    let leap = svc
+        .record_daily_usage_for_date("u_date", "2024-02-29", i64::MAX, 0)
+        .await
+        .unwrap();
+    assert_eq!(leap.requests, i64::MAX);
+    assert!(matches!(
+        svc.record_daily_usage_for_date("u_date", "2024-02-29", 1, 0)
+            .await
+            .unwrap_err(),
+        SubscriptionsError::InvalidInput(_)
+    ));
+
+    // 3. Late Phase-3 callback cannot attach a stale checkout onto an already-subscribed account.
+    let svc_for_cb = svc.clone();
+    let late_res = svc
+        .reserve_checkout_at("u_late_sub", "pro", NOW, move || async move {
+            // Simulate a webhook activating a subscription while checkout creation was in flight.
+            let mut active = PlanEntitlementRecord::with_plan("u_late_sub", "enterprise");
+            active.subscription_id = Some("sub_webhook_won".into());
+            active.paid_until = Some(NOW + 30 * DAY);
+            svc_for_cb.upsert_entitlement(&active).await.unwrap();
+            Ok(CreatedCheckout {
+                id: "co_stale".into(),
+                url: "https://polar.sh/checkout/co_stale".into(),
+                expires_at: NOW + 3_600,
+            })
+        })
+        .await
+        .expect_err("late checkout must not overwrite active subscription");
+    assert!(matches!(late_res, SubscriptionsError::AlreadySubscribed));
+    let row = svc.get_entitlement("u_late_sub").await.unwrap().unwrap();
+    assert_eq!(row.subscription_id.as_deref(), Some("sub_webhook_won"));
+    assert_eq!(row.checkout_id, None);
+
+    // 4. Late Rejected callback cannot clear a newer replacement reservation!
+    let svc_for_rej = svc.clone();
+    let rej_res = svc
+        .reserve_checkout_at("u_late_rej", "pro", NOW, move || async move {
+            // Simulate reservation A expiring and replacement reservation B claiming at NOW + 100.
+            let mut replacement = PlanEntitlementRecord::free("u_late_rej");
+            replacement.checkout_pending_at = Some(NOW + 100);
+            replacement.checkout_plan = Some("pro".into());
+            svc_for_rej.upsert_entitlement(&replacement).await.unwrap();
+            Err(CheckoutCreateError::Rejected("bad coupon".into()))
+        })
+        .await
+        .expect_err("rejected checkout returns CheckoutRejected");
+    assert!(matches!(rej_res, SubscriptionsError::CheckoutRejected(_)));
+    let after_rej = svc.get_entitlement("u_late_rej").await.unwrap().unwrap();
+    assert_eq!(after_rej.checkout_pending_at, Some(NOW + 100));
+
+    Ok(())
+}

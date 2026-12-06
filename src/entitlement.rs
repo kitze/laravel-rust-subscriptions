@@ -99,31 +99,36 @@ impl PlanCatalog {
             config.free_day_limit,
         ));
 
-        let mut pro = PlanTier::new(
-            "pro",
-            "Pro",
-            10,
-            config.pro_minute_limit,
-            config.pro_day_limit,
-        )
-        .with_monthly_cents(config.pro_monthly_cents);
-        if let Some(id) = &config.pro_product_id {
-            pro = pro.with_product_id(id);
+        if free_slug != "pro" {
+            let mut pro = PlanTier::new(
+                "pro",
+                "Pro",
+                10,
+                config.pro_minute_limit,
+                config.pro_day_limit,
+            )
+            .with_monthly_cents(config.pro_monthly_cents);
+            if let Some(id) = &config.pro_product_id {
+                pro = pro.with_product_id(id);
+            }
+            catalog = catalog.with_tier(pro);
         }
-        catalog = catalog.with_tier(pro);
 
-        let mut enterprise = PlanTier::new(
-            "enterprise",
-            "Enterprise",
-            20,
-            config.enterprise_minute_limit,
-            config.enterprise_day_limit,
-        )
-        .with_monthly_cents(config.enterprise_monthly_cents);
-        if let Some(id) = &config.enterprise_product_id {
-            enterprise = enterprise.with_product_id(id);
+        if free_slug != "enterprise" {
+            let mut enterprise = PlanTier::new(
+                "enterprise",
+                "Enterprise",
+                20,
+                config.enterprise_minute_limit,
+                config.enterprise_day_limit,
+            )
+            .with_monthly_cents(config.enterprise_monthly_cents);
+            if let Some(id) = &config.enterprise_product_id {
+                enterprise = enterprise.with_product_id(id);
+            }
+            catalog = catalog.with_tier(enterprise);
         }
-        catalog.with_tier(enterprise)
+        catalog
     }
 
     /// Inserts or replaces a tier in the catalog.
@@ -327,7 +332,11 @@ pub fn subscription_phase(
         },
         "past_due" => SubscriptionPhase::Entitled {
             paid_until: period_end,
-            grace_until: with_grace,
+            grace_until: if subscription.cancel_at_period_end {
+                period_end
+            } else {
+                with_grace
+            },
         },
         "canceled" => {
             let end = subscription
@@ -702,6 +711,20 @@ fn evaluate_subscription_outcome(
             {
                 return SubscriptionOutcome::Entitled(entitlement);
             }
+            // If the missing subscription ID came from a newly paid checkout (eventual consistency
+            // 404 right after checkout confirmation), keep state so the checkout handoff records
+            // `subscription_id` rather than silently dropping the paid checkout.
+            let newly_handed_off = previous
+                .and_then(|p| p.subscription_id.as_deref())
+                .is_none()
+                && observed
+                    .checkout
+                    .as_ref()
+                    .and_then(|c| c.subscription_id.as_deref())
+                    .is_some();
+            if newly_handed_off {
+                return SubscriptionOutcome::Keep { warning };
+            }
             let expired = entitlement_state(previous, catalog, now_secs) == EntitlementState::Free;
             if expired {
                 SubscriptionOutcome::Ended { warning }
@@ -808,17 +831,21 @@ pub fn next_entitlement_patch(
 
     match &observed.checkout {
         None => {
-            let reserved_at = previous.and_then(|p| {
-                if p.checkout_id.is_some() {
-                    None
-                } else {
-                    p.checkout_pending_at
+            if let Some(prev) = previous {
+                if prev.checkout_id.is_some() {
+                    // Missing/deleted open checkout: release once past its stored expiry + stale window
+                    // so the user is never permanently locked out with CheckoutPendingVerification.
+                    let ref_ts = prev.checkout_expires_at.or(prev.checkout_pending_at);
+                    if let Some(ts) = ref_ts
+                        && ts < now_secs.saturating_sub(timings.checkout_stale_secs)
+                    {
+                        patch.clear_checkout();
+                    }
+                } else if let Some(pending_at) = prev.checkout_pending_at
+                    && pending_at < now_secs.saturating_sub(timings.checkout_reservation_ttl_secs)
+                {
+                    patch.clear_checkout();
                 }
-            });
-            if let Some(pending_at) = reserved_at
-                && pending_at < now_secs.saturating_sub(timings.checkout_reservation_ttl_secs)
-            {
-                patch.clear_checkout();
             }
         }
         Some(checkout) => {

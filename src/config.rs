@@ -108,6 +108,12 @@ impl SubscriptionsConfig {
         {
             return Err("SUBSCRIPTIONS_FREE_PLAN must be 1..=64 ASCII slug characters.".into());
         }
+        if matches!(free, "pro" | "enterprise") {
+            return Err(
+                "SUBSCRIPTIONS_FREE_PLAN must not collide with built-in paid tiers ('pro', 'enterprise')."
+                    .into(),
+            );
+        }
         if self.grace_period_secs < 0 {
             return Err("SUBSCRIPTIONS_GRACE_PERIOD_SECS must be >= 0.".into());
         }

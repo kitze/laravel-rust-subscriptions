@@ -154,11 +154,17 @@ pub(crate) async fn consume_window_in_tx(
                  WHEN account_request_limits.window_start < {window_start} THEN 1
                  ELSE account_request_limits.count + 1
              END,
-             window_start = {window_start},
-             updated_at = {now_secs}
+             window_start = CASE
+                 WHEN account_request_limits.window_start < {window_start} THEN {window_start}
+                 ELSE account_request_limits.window_start
+             END,
+             updated_at = CASE
+                 WHEN account_request_limits.updated_at < {now_secs} THEN {now_secs}
+                 ELSE account_request_limits.updated_at
+             END
          WHERE account_request_limits.window_start < {window_start}
             OR account_request_limits.count < {max_requests}
-         RETURNING count"
+         RETURNING count, window_start"
     )
     .select_one()
     .await?;
@@ -172,6 +178,8 @@ pub(crate) async fn consume_window_in_tx(
     };
 
     let count: i64 = row.try_get("count")?;
+    let effective_window_start: i64 = row.try_get("window_start")?;
+    let effective_reset_at = effective_window_start.saturating_add(duration_secs.max(1));
     let remaining = max_requests.saturating_sub(count).max(0);
 
     Ok(WindowLimitOutcome {
@@ -179,8 +187,8 @@ pub(crate) async fn consume_window_in_tx(
         count,
         limit: max_requests,
         remaining,
-        window_start,
-        reset_at,
+        window_start: effective_window_start,
+        reset_at: effective_reset_at,
     })
 }
 
@@ -216,7 +224,7 @@ pub async fn consume_window_limit(
     }
 }
 
-/// Validates a `YYYY-MM-DD` UTC date string.
+/// Validates a `YYYY-MM-DD` Gregorian calendar UTC date string.
 pub(crate) fn validate_utc_date(utc_date: &str) -> Result<String, SubscriptionsError> {
     let bytes = utc_date.as_bytes();
     if bytes.len() != 10
@@ -230,6 +238,36 @@ pub(crate) fn validate_utc_date(utc_date: &str) -> Result<String, SubscriptionsE
         return Err(SubscriptionsError::InvalidInput(
             "utc_date must have format YYYY-MM-DD".into(),
         ));
+    }
+    let year: i32 = utc_date[0..4]
+        .parse()
+        .map_err(|_| SubscriptionsError::InvalidInput("invalid utc_date year".into()))?;
+    let month: u32 = utc_date[5..7]
+        .parse()
+        .map_err(|_| SubscriptionsError::InvalidInput("invalid utc_date month".into()))?;
+    let day: u32 = utc_date[8..10]
+        .parse()
+        .map_err(|_| SubscriptionsError::InvalidInput("invalid utc_date day".into()))?;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => {
+            return Err(SubscriptionsError::InvalidInput(
+                "utc_date month must be 01..=12".into(),
+            ));
+        }
+    };
+    if day == 0 || day > max_day {
+        return Err(SubscriptionsError::InvalidInput(format!(
+            "utc_date day {day:02} is invalid for {year:04}-{month:02}"
+        )));
     }
     Ok(utc_date.to_owned())
 }
