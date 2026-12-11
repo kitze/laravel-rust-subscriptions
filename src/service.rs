@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::SubscriptionsConfig;
@@ -132,7 +132,7 @@ fn same_basis(a: Option<&PlanEntitlementRecord>, b: Option<&PlanEntitlementRecor
     a == b
 }
 
-fn parse_entitlement_row(row: &db::AnyRow) -> Result<PlanEntitlementRecord, SubscriptionsError> {
+fn parse_entitlement_row(row: &db::Row) -> Result<PlanEntitlementRecord, SubscriptionsError> {
     Ok(PlanEntitlementRecord {
         user_id: row.try_get("user_id")?,
         plan: row.try_get("plan")?,
@@ -155,7 +155,7 @@ fn parse_entitlement_row(row: &db::AnyRow) -> Result<PlanEntitlementRecord, Subs
 }
 
 async fn find_entitlement_in_tx(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     user_id: &str,
 ) -> Result<Option<PlanEntitlementRecord>, SubscriptionsError> {
     let row = db::query!(
@@ -175,7 +175,7 @@ async fn find_entitlement_in_tx(
 }
 
 async fn upsert_entitlement_in_tx(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     record: &PlanEntitlementRecord,
 ) -> Result<(), SubscriptionsError> {
     let now_ts = laravel::now().timestamp();

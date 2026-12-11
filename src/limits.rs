@@ -1,4 +1,4 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SubscriptionsError;
@@ -122,7 +122,7 @@ pub(crate) fn validate_window_kind(kind: &str) -> Result<String, SubscriptionsEr
 /// so concurrent requests across app instances and multiple API keys serialize cleanly at the DB layer
 /// and never exceed `max_requests`.
 pub(crate) async fn consume_window_in_tx(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     owner_id: &str,
     window_kind: &str,
     duration_secs: i64,

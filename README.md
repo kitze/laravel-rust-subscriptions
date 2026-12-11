@@ -201,7 +201,7 @@ Resilient recurring SaaS subscription entitlements, checkout reservation TTLs, o
 
 # laravel-rust-subscriptions
 
-Resilient recurring SaaS subscription entitlements, checkout reservation TTLs, outage grace periods, shared-organization customer sync, and atomic multi-window account quotas for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Resilient recurring SaaS subscription entitlements, checkout reservation TTLs, outage grace periods, shared-organization customer sync, and atomic multi-window account quotas for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
