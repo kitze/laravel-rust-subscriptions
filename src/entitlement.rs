@@ -190,6 +190,21 @@ impl PlanCatalog {
         let tier = self.tiers.get(slug).unwrap_or_else(|| self.free_tier());
         (tier.minute_limit, tier.day_limit)
     }
+
+    /// Validates that no two paid tiers map to the same normalized provider product ID.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for tier in self.tiers.values().filter(|t| t.slug != self.free_slug) {
+            if let Some(pid) = tier.product_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !seen.insert(pid)
+            {
+                return Err(format!(
+                    "Duplicate provider product_id '{pid}' mapped to multiple paid tiers."
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Timings controlling grace periods, checkout reservation deadlines, and sync cadence.
@@ -370,6 +385,8 @@ pub struct ResolvedEntitlement {
 }
 
 /// Selects the highest-rank entitled tier among `subscriptions` whose `grace_until > now_secs`.
+/// When multiple subscriptions match the same tier, chooses deterministically by greatest
+/// `(paid_until, grace_until, subscription_id)` regardless of provider response order.
 #[must_use]
 pub fn resolve_plan_entitlement(
     subscriptions: &[PlanSubscription],
@@ -381,6 +398,7 @@ pub fn resolve_plan_entitlement(
         let Some(expected_product_id) = tier.product_id.as_deref() else {
             continue;
         };
+        let mut best: Option<ResolvedEntitlement> = None;
         for sub in subscriptions {
             if sub.product_id != expected_product_id {
                 continue;
@@ -391,15 +409,31 @@ pub fn resolve_plan_entitlement(
             } = subscription_phase(sub, grace_period_secs, now_secs)
                 && grace_until > now_secs
             {
-                return Some(ResolvedEntitlement {
-                    plan: tier.slug.clone(),
-                    paid_until,
-                    grace_until,
-                    paid_amount: sub.amount,
-                    paid_currency: sub.currency.clone(),
-                    subscription_id: sub.id.clone(),
-                });
+                let replace = match &best {
+                    None => true,
+                    Some(current) => {
+                        (paid_until, grace_until, sub.id.as_str())
+                            > (
+                                current.paid_until,
+                                current.grace_until,
+                                current.subscription_id.as_str(),
+                            )
+                    }
+                };
+                if replace {
+                    best = Some(ResolvedEntitlement {
+                        plan: tier.slug.clone(),
+                        paid_until,
+                        grace_until,
+                        paid_amount: sub.amount,
+                        paid_currency: sub.currency.clone(),
+                        subscription_id: sub.id.clone(),
+                    });
+                }
             }
+        }
+        if best.is_some() {
+            return best;
         }
     }
     None
@@ -473,11 +507,16 @@ impl PlanEntitlementRecord {
         }
     }
 
-    /// Derives the current checkout lifecycle state (`None -> Reserved -> Open -> Active`).
+    /// Derives the current checkout lifecycle state (`None -> Reserved -> Open -> Verifying -> Active`).
     #[must_use]
     pub fn checkout_state(&self) -> CheckoutLifecycleState {
         if let Some(sub_id) = &self.subscription_id {
-            return CheckoutLifecycleState::Active {
+            if self.paid_until.is_some() {
+                return CheckoutLifecycleState::Active {
+                    subscription_id: sub_id.clone(),
+                };
+            }
+            return CheckoutLifecycleState::Verifying {
                 subscription_id: sub_id.clone(),
             };
         }
@@ -530,7 +569,7 @@ impl PlanEntitlementRecord {
     }
 }
 
-/// Explicit checkout lifecycle state: `None -> Reserved -> Open -> Active`.
+/// Explicit checkout lifecycle state: `None -> Reserved -> Open -> Verifying -> Active`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum CheckoutLifecycleState {
@@ -544,6 +583,10 @@ pub enum CheckoutLifecycleState {
         url: String,
         plan: Option<String>,
         expires_at: Option<i64>,
+    },
+    /// Checkout handed off a subscription ID that has not yet been confirmed as entitled.
+    Verifying {
+        subscription_id: String,
     },
     Active {
         subscription_id: String,
@@ -700,9 +743,10 @@ fn evaluate_subscription_outcome(
     previous: Option<&PlanEntitlementRecord>,
     observed: &PlanObservation,
     catalog: &PlanCatalog,
-    grace_period_secs: i64,
+    timings: &StateMachineTimings,
     now_secs: i64,
 ) -> SubscriptionOutcome {
+    let grace_period_secs = timings.grace_period_secs;
     match &observed.tracked {
         TrackedSubscription::Missing => {
             let warning = Some("Tracked subscription not found in billing provider".to_owned());
@@ -712,8 +756,8 @@ fn evaluate_subscription_outcome(
                 return SubscriptionOutcome::Entitled(entitlement);
             }
             // If the missing subscription ID came from a newly paid checkout (eventual consistency
-            // 404 right after checkout confirmation), keep state so the checkout handoff records
-            // `subscription_id` rather than silently dropping the paid checkout.
+            // 404 right after checkout confirmation), or is still within its bounded handoff
+            // verification window across multiple refreshes, keep state so targeted recovery works.
             let newly_handed_off = previous
                 .and_then(|p| p.subscription_id.as_deref())
                 .is_none()
@@ -722,7 +766,14 @@ fn evaluate_subscription_outcome(
                     .as_ref()
                     .and_then(|c| c.subscription_id.as_deref())
                     .is_some();
-            if newly_handed_off {
+            let verifying_handoff = previous.is_some_and(|p| {
+                p.subscription_id.is_some()
+                    && p.paid_until.is_none()
+                    && p.checkout_pending_at.is_some_and(|ts| {
+                        ts.saturating_add(timings.checkout_reservation_ttl_secs) > now_secs
+                    })
+            });
+            if newly_handed_off || verifying_handoff {
                 return SubscriptionOutcome::Keep { warning };
             }
             let expired = entitlement_state(previous, catalog, now_secs) == EntitlementState::Free;
@@ -783,7 +834,7 @@ pub fn next_entitlement_patch(
         previous,
         observed,
         catalog,
-        timings.grace_period_secs,
+        timings,
         now_secs,
     );
 
@@ -791,6 +842,7 @@ pub fn next_entitlement_patch(
         return None;
     }
 
+    let unresolved_warning = matches!(outcome, SubscriptionOutcome::Keep { warning: Some(_) });
     let sync_error = match &outcome {
         SubscriptionOutcome::Entitled(_) => FieldPatch::Clear,
         SubscriptionOutcome::Ended { warning } | SubscriptionOutcome::Keep { warning } => {
@@ -798,13 +850,32 @@ pub fn next_entitlement_patch(
         }
     };
 
-    let mut patch = EntitlementPatch {
-        synced_at: FieldPatch::Set(now_secs),
-        sync_failures: Some(0),
-        sync_failed_at: FieldPatch::Clear,
-        sync_error,
-        next_sync_at: FieldPatch::Set(now_secs.saturating_add(timings.sync_interval_secs)),
-        ..EntitlementPatch::default()
+    let mut patch = if unresolved_warning {
+        // Keep the last clean `synced_at` timestamp when reconciliation remains unresolved
+        // so `is_sync_stale()` surfaces prolonged missing/unknown observations, and back off retries.
+        let next_failures = previous.map_or(1, |p| p.sync_failures.saturating_add(1));
+        let delay = sync_backoff_secs(
+            next_failures,
+            timings.sync_interval_secs,
+            timings.max_sync_backoff_secs,
+        );
+        EntitlementPatch {
+            synced_at: FieldPatch::Keep,
+            sync_failures: Some(next_failures),
+            sync_failed_at: FieldPatch::Set(now_secs),
+            sync_error,
+            next_sync_at: FieldPatch::Set(now_secs.saturating_add(delay)),
+            ..EntitlementPatch::default()
+        }
+    } else {
+        EntitlementPatch {
+            synced_at: FieldPatch::Set(now_secs),
+            sync_failures: Some(0),
+            sync_failed_at: FieldPatch::Clear,
+            sync_error,
+            next_sync_at: FieldPatch::Set(now_secs.saturating_add(timings.sync_interval_secs)),
+            ..EntitlementPatch::default()
+        }
     };
 
     let outcome_is_keep = matches!(outcome, SubscriptionOutcome::Keep { .. });
@@ -833,16 +904,17 @@ pub fn next_entitlement_patch(
         None => {
             if let Some(prev) = previous {
                 if prev.checkout_id.is_some() {
-                    // Missing/deleted open checkout: release once past its stored expiry + stale window
+                    // Missing/deleted open checkout: release once at or past its stored expiry + stale window
                     // so the user is never permanently locked out with CheckoutPendingVerification.
                     let ref_ts = prev.checkout_expires_at.or(prev.checkout_pending_at);
                     if let Some(ts) = ref_ts
-                        && ts < now_secs.saturating_sub(timings.checkout_stale_secs)
+                        && ts.saturating_add(timings.checkout_stale_secs) <= now_secs
                     {
                         patch.clear_checkout();
                     }
-                } else if let Some(pending_at) = prev.checkout_pending_at
-                    && pending_at < now_secs.saturating_sub(timings.checkout_reservation_ttl_secs)
+                } else if prev.subscription_id.is_none()
+                    && let Some(pending_at) = prev.checkout_pending_at
+                    && pending_at.saturating_add(timings.checkout_reservation_ttl_secs) <= now_secs
                 {
                     patch.clear_checkout();
                 }
@@ -851,11 +923,16 @@ pub fn next_entitlement_patch(
         Some(checkout) => {
             if let Some(sub_id) = &checkout.subscription_id {
                 // Paid checkout: hand off to the subscription even before it activates.
+                // Retain a bounded handoff verification anchor in `checkout_pending_at` so
+                // multiple transient provider 404s do not prematurely drop `subscription_id`.
                 patch.clear_checkout();
                 patch.subscription_id = FieldPatch::Set(sub_id.clone());
+                patch.checkout_pending_at = FieldPatch::Set(now_secs);
             } else {
-                let stale =
-                    checkout.expires_at < now_secs.saturating_sub(timings.checkout_stale_secs);
+                let stale = checkout
+                    .expires_at
+                    .saturating_add(timings.checkout_stale_secs)
+                    <= now_secs;
                 let terminal = matches!(checkout.status.as_str(), "expired" | "failed");
                 if stale || terminal {
                     patch.clear_checkout();
@@ -881,8 +958,8 @@ pub fn next_entitlement_patch(
 pub fn sync_backoff_secs(failures: i32, base_interval_secs: i64, max_backoff_secs: i64) -> i64 {
     let base = base_interval_secs.max(1);
     let max = max_backoff_secs.max(base);
-    let clamped_failures = failures.clamp(1, 10) as u32;
-    let multiplier = 1_i64 << (clamped_failures - 1);
+    let exponent = failures.saturating_sub(1).clamp(0, 10) as u32;
+    let multiplier = 1_i64 << exponent;
     base.saturating_mul(multiplier).min(max)
 }
 

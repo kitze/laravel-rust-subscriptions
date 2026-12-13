@@ -23,8 +23,8 @@ pub use crate::config::{
     SubscriptionsConfig,
 };
 pub use crate::customer_sync::{
-    CustomerSyncGateway, CustomerSyncOutcome, CustomerSyncUser, ProviderCustomer,
-    sync_shared_org_customer,
+    CustomerSyncGateway, CustomerSyncOutcome, CustomerSyncUser, DEFAULT_CUSTOMER_SYNC_TIMEOUT,
+    ProviderCustomer, sync_shared_org_customer, sync_shared_org_customer_with_timeout,
 };
 pub use crate::entitlement::{
     CheckoutLifecycleState, EntitlementPatch, EntitlementState, FieldPatch, PlanCatalog,
@@ -59,10 +59,7 @@ impl ServiceProvider for SubscriptionsServiceProvider {
 
         app.singleton(async |app| {
             let config = app.config().section::<SubscriptionsConfig>().clone();
-            if let Err(err) = config.validate() {
-                tracing::error!(error = %err, "Invalid SUBSCRIPTIONS_* configuration");
-            }
-            Ok(SubscriptionService::new(config))
+            SubscriptionService::try_new(config).map_err(laravel::Error::from)
         });
     }
 }

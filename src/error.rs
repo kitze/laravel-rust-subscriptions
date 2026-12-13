@@ -44,6 +44,10 @@ pub enum SubscriptionsError {
     #[status(502)]
     ProviderError(String),
 
+    #[error("Entitlement row changed concurrently during synchronization; retry shortly.")]
+    #[status(409)]
+    SyncConflict,
+
     #[error("Invalid subscriptions input: {0}")]
     #[status(422)]
     InvalidInput(String),

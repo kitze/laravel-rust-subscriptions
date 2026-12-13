@@ -1,6 +1,10 @@
 use std::future::Future;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+/// Default upper bound for non-blocking sign-up customer synchronization.
+pub const DEFAULT_CUSTOMER_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimal user identity required for multi-app shared-org billing customer sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +105,18 @@ pub async fn sync_shared_org_customer<G: CustomerSyncGateway>(
     enabled: bool,
     user: &CustomerSyncUser,
 ) -> CustomerSyncOutcome {
+    sync_shared_org_customer_with_timeout(gateway, enabled, user, DEFAULT_CUSTOMER_SYNC_TIMEOUT)
+        .await
+}
+
+/// Timeout-bounded variant of [`sync_shared_org_customer`] ensuring a hung billing provider
+/// future never blocks registration indefinitely.
+pub async fn sync_shared_org_customer_with_timeout<G: CustomerSyncGateway>(
+    gateway: &G,
+    enabled: bool,
+    user: &CustomerSyncUser,
+    timeout: Duration,
+) -> CustomerSyncOutcome {
     if !enabled {
         return CustomerSyncOutcome::SkippedDisabled;
     }
@@ -111,6 +127,25 @@ pub async fn sync_shared_org_customer<G: CustomerSyncGateway>(
         return CustomerSyncOutcome::SkippedInvalidInput;
     }
 
+    match tokio::time::timeout(timeout, sync_shared_org_customer_inner(gateway, user_id, email, user.name.as_deref())).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            tracing::error!(
+                email = %email,
+                timeout_ms = timeout.as_millis(),
+                "shared-org customer sync timed out; sign-up continues"
+            );
+            CustomerSyncOutcome::FailedIgnored("shared-org customer sync timed out".into())
+        }
+    }
+}
+
+async fn sync_shared_org_customer_inner<G: CustomerSyncGateway>(
+    gateway: &G,
+    user_id: &str,
+    email: &str,
+    name: Option<&str>,
+) -> CustomerSyncOutcome {
     let existing = match gateway.find_customer_by_email(email).await {
         Ok(existing) => existing,
         Err(err) => {
@@ -124,10 +159,7 @@ pub async fn sync_shared_org_customer<G: CustomerSyncGateway>(
     };
 
     let Some(existing) = existing else {
-        return match gateway
-            .create_customer(email, user_id, user.name.as_deref())
-            .await
-        {
+        return match gateway.create_customer(email, user_id, name).await {
             Ok(created) => CustomerSyncOutcome::Created {
                 customer_id: created.id,
             },

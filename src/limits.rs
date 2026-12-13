@@ -170,10 +170,22 @@ pub(crate) async fn consume_window_in_tx(
     .await?;
 
     let Some(row) = row else {
+        // Under clock skew, the stored window_start may be ahead of our local `window_start`.
+        // Read the authoritative window_start inside the same transaction for accurate reset_at.
+        let stored_start: Option<i64> = db::query!(
+            tx,
+            "SELECT window_start FROM account_request_limits WHERE bucket_key = {bucket_key} LIMIT 1"
+        )
+        .scalar()
+        .await?;
+        let effective_reset_at = stored_start
+            .map(|start| start.saturating_add(duration_secs.max(1)))
+            .unwrap_or(reset_at);
+
         return Err(SubscriptionsError::RateLimitExceeded {
             window: window_kind,
             limit: max_requests,
-            reset_at,
+            reset_at: effective_reset_at,
         });
     };
 
@@ -203,24 +215,28 @@ pub async fn consume_window_limit(
     let owner_id = validate_owner_id(owner_id)?;
     let window_kind = validate_window_kind(window_kind)?;
 
-    let tx_res: Result<Result<WindowLimitOutcome, SubscriptionsError>, laravel::Error> =
-        db::transaction(async move |tx| {
-            let outcome = consume_window_in_tx(
-                tx,
-                &owner_id,
-                &window_kind,
-                duration_secs,
-                max_requests,
-                now_secs,
-            )
-            .await;
-            Ok(outcome)
-        })
-        .await;
+    let tx_res: Result<WindowLimitOutcome, laravel::Error> = db::transaction(async move |tx| {
+        consume_window_in_tx(
+            tx,
+            &owner_id,
+            &window_kind,
+            duration_secs,
+            max_requests,
+            now_secs,
+        )
+        .await
+        .map_err(laravel::Error::from)
+    })
+    .await;
 
     match tx_res {
-        Ok(inner) => inner,
-        Err(err) => Err(err.into()),
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            if let Some(domain_err) = err.downcast_ref::<SubscriptionsError>() {
+                return Err(crate::service::clone_subscriptions_err(domain_err));
+            }
+            Err(err.into())
+        }
     }
 }
 

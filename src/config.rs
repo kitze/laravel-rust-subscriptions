@@ -145,6 +145,22 @@ impl SubscriptionsConfig {
         {
             return Err("All rate/quota limits must be > 0.".into());
         }
+        let pro_id = self
+            .pro_product_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let enterprise_id = self
+            .enterprise_product_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if pro_id.is_some() && pro_id == enterprise_id {
+            return Err(
+                "SUBSCRIPTIONS_PRO_PRODUCT_ID and SUBSCRIPTIONS_ENTERPRISE_PRODUCT_ID must be distinct."
+                    .into(),
+            );
+        }
         Ok(())
     }
 }

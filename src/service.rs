@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use laravel::db::{self, Transaction};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::Instant;
 
 use crate::config::SubscriptionsConfig;
 use crate::entitlement::{
@@ -174,6 +175,85 @@ async fn find_entitlement_in_tx(
     row.as_ref().map(parse_entitlement_row).transpose()
 }
 
+fn is_already_subscribed(
+    existing: &PlanEntitlementRecord,
+    catalog: &PlanCatalog,
+    now_secs: i64,
+) -> bool {
+    existing.subscription_id.is_some()
+        || entitlement_state(Some(existing), catalog, now_secs) != EntitlementState::Free
+}
+
+async fn lock_or_create_entitlement_row_in_tx(
+    tx: &mut Transaction<'_>,
+    user_id: &str,
+    free_slug: &str,
+) -> Result<(), SubscriptionsError> {
+    let now_ts = laravel::now().timestamp();
+    db::query!(
+        tx,
+        "INSERT INTO plan_entitlements (user_id, plan, sync_failures, created_at, updated_at)
+         VALUES ({user_id}, {free_slug}, 0, {now_ts}, {now_ts})
+         ON CONFLICT (user_id) DO NOTHING"
+    )
+    .insert()
+    .await?;
+
+    db::query!(
+        tx,
+        "UPDATE plan_entitlements SET updated_at = updated_at WHERE user_id = {user_id}"
+    )
+    .update()
+    .await?;
+
+    Ok(())
+}
+
+async fn insert_entitlement_if_absent_in_tx(
+    tx: &mut Transaction<'_>,
+    record: &PlanEntitlementRecord,
+) -> Result<bool, SubscriptionsError> {
+    let now_ts = laravel::now().timestamp();
+    let user_id = record.user_id.as_str();
+    let plan = record.plan.as_str();
+    let paid_until = record.paid_until;
+    let grace_until = record.grace_until;
+    let paid_amount = record.paid_amount;
+    let paid_currency = record.paid_currency.as_deref();
+    let subscription_id = record.subscription_id.as_deref();
+    let checkout_id = record.checkout_id.as_deref();
+    let checkout_plan = record.checkout_plan.as_deref();
+    let checkout_url = record.checkout_url.as_deref();
+    let checkout_expires_at = record.checkout_expires_at;
+    let checkout_pending_at = record.checkout_pending_at;
+    let synced_at = record.synced_at;
+    let sync_failures = record.sync_failures;
+    let sync_failed_at = record.sync_failed_at;
+    let sync_error = record.sync_error.as_deref();
+    let next_sync_at = record.next_sync_at;
+
+    let inserted = db::query!(
+        tx,
+        "INSERT INTO plan_entitlements (
+            user_id, plan, paid_until, grace_until, paid_amount, paid_currency,
+            subscription_id, checkout_id, checkout_plan, checkout_url,
+            checkout_expires_at, checkout_pending_at, synced_at, sync_failures,
+            sync_failed_at, sync_error, next_sync_at, created_at, updated_at
+         ) VALUES (
+            {user_id}, {plan}, {paid_until}, {grace_until}, {paid_amount}, {paid_currency},
+            {subscription_id}, {checkout_id}, {checkout_plan}, {checkout_url},
+            {checkout_expires_at}, {checkout_pending_at}, {synced_at}, {sync_failures},
+            {sync_failed_at}, {sync_error}, {next_sync_at}, {now_ts}, {now_ts}
+         )
+         ON CONFLICT (user_id) DO NOTHING
+         RETURNING user_id"
+    )
+    .select_one()
+    .await?;
+
+    Ok(inserted.is_some())
+}
+
 async fn upsert_entitlement_in_tx(
     tx: &mut Transaction<'_>,
     record: &PlanEntitlementRecord,
@@ -249,6 +329,21 @@ impl SubscriptionService {
         }
     }
 
+    /// Validating constructor for [`SubscriptionService`], rejecting invalid config or
+    /// duplicate product mappings at startup.
+    pub fn try_new(config: SubscriptionsConfig) -> Result<Self, SubscriptionsError> {
+        config.validate().map_err(SubscriptionsError::InvalidConfig)?;
+        let catalog = PlanCatalog::from_config(&config);
+        catalog.validate().map_err(SubscriptionsError::InvalidConfig)?;
+        let timings = StateMachineTimings::from(&config);
+        Ok(Self {
+            config,
+            catalog,
+            timings,
+            user_locks: Arc::new(UserLocks::default()),
+        })
+    }
+
     /// Creates a new [`SubscriptionService`] with a custom [`PlanCatalog`] (e.g. `free`/`pro`/`studio`/`scale`).
     #[must_use]
     pub fn with_catalog(config: SubscriptionsConfig, catalog: PlanCatalog) -> Self {
@@ -259,6 +354,22 @@ impl SubscriptionService {
             timings,
             user_locks: Arc::new(UserLocks::default()),
         }
+    }
+
+    /// Validating constructor for [`SubscriptionService`] with a custom [`PlanCatalog`].
+    pub fn try_with_catalog(
+        config: SubscriptionsConfig,
+        catalog: PlanCatalog,
+    ) -> Result<Self, SubscriptionsError> {
+        config.validate().map_err(SubscriptionsError::InvalidConfig)?;
+        catalog.validate().map_err(SubscriptionsError::InvalidConfig)?;
+        let timings = StateMachineTimings::from(&config);
+        Ok(Self {
+            config,
+            catalog,
+            timings,
+            user_locks: Arc::new(UserLocks::default()),
+        })
     }
 
     #[must_use]
@@ -278,6 +389,9 @@ impl SubscriptionService {
 
     fn ensure_valid_config(&self) -> Result<(), SubscriptionsError> {
         self.config
+            .validate()
+            .map_err(SubscriptionsError::InvalidConfig)?;
+        self.catalog
             .validate()
             .map_err(SubscriptionsError::InvalidConfig)
     }
@@ -343,17 +457,22 @@ impl SubscriptionService {
         &self,
         record: &PlanEntitlementRecord,
     ) -> Result<(), SubscriptionsError> {
-        validate_owner_id(&record.user_id)?;
-        let record = record.clone();
-        let tx_res: Result<Result<(), SubscriptionsError>, laravel::Error> =
-            db::transaction(async move |tx| {
-                let res = upsert_entitlement_in_tx(tx, &record).await;
-                Ok(res)
-            })
-            .await;
+        let mut record = record.clone();
+        record.user_id = validate_owner_id(&record.user_id)?;
+        let tx_res: Result<(), laravel::Error> = db::transaction(async move |tx| {
+            upsert_entitlement_in_tx(tx, &record)
+                .await
+                .map_err(laravel::Error::from)
+        })
+        .await;
         match tx_res {
-            Ok(inner) => inner,
-            Err(err) => Err(err.into()),
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let Some(domain_err) = err.downcast_ref::<SubscriptionsError>() {
+                    return Err(clone_subscriptions_err(domain_err));
+                }
+                Err(err.into())
+            }
         }
     }
 
@@ -365,6 +484,28 @@ impl SubscriptionService {
         message: &str,
         now_secs: i64,
     ) -> Result<(), SubscriptionsError> {
+        self.record_sync_failure_inner(user_id, None, message, now_secs)
+            .await
+    }
+
+    async fn record_sync_failure_if_basis(
+        &self,
+        user_id: &str,
+        expected_basis: Option<&PlanEntitlementRecord>,
+        message: &str,
+        now_secs: i64,
+    ) -> Result<(), SubscriptionsError> {
+        self.record_sync_failure_inner(user_id, Some(expected_basis.cloned()), message, now_secs)
+            .await
+    }
+
+    async fn record_sync_failure_inner(
+        &self,
+        user_id: &str,
+        expected_basis: Option<Option<PlanEntitlementRecord>>,
+        message: &str,
+        now_secs: i64,
+    ) -> Result<(), SubscriptionsError> {
         let user_id = validate_owner_id(user_id)?;
         let sanitized = sanitize_error(message);
         let base = self.timings.sync_interval_secs;
@@ -372,48 +513,73 @@ impl SubscriptionService {
         let user_lock = self.user_locks.lock_for(&user_id);
         let _guard = user_lock.lock().await;
 
-        let tx_res: Result<Result<(), SubscriptionsError>, laravel::Error> =
-            db::transaction(async move |tx| {
-                let now_ts = laravel::now().timestamp();
-                let row = db::query!(
-                    tx,
-                    "UPDATE plan_entitlements
-                     SET sync_failures = CASE
-                             WHEN sync_failures < 2147483647 THEN sync_failures + 1
-                             ELSE sync_failures
-                         END,
-                         sync_failed_at = {now_secs},
-                         sync_error = {sanitized},
-                         updated_at = {now_ts}
-                     WHERE user_id = {user_id}
-                     RETURNING sync_failures"
-                )
-                .select_one()
-                .await?;
+        let tx_res: Result<(), laravel::Error> = db::transaction(async move |tx| {
+            let now_ts = laravel::now().timestamp();
+            // Lock existing row before basis check or failure update.
+            let locked = db::query!(
+                tx,
+                "UPDATE plan_entitlements SET updated_at = updated_at WHERE user_id = {user_id}"
+            )
+            .update()
+            .await?;
+            if locked == 0 {
+                return Ok(());
+            }
 
-                let Some(row) = row else {
-                    return Ok(Ok(()));
-                };
-                let failures: i32 = row.try_get("sync_failures")?;
-                let delay = sync_backoff_secs(failures, base, max_backoff);
-                let next_sync_at = now_secs.saturating_add(delay);
+            if let Some(expected) = expected_basis {
+                let current = find_entitlement_in_tx(tx, &user_id)
+                    .await
+                    .map_err(laravel::Error::from)?;
+                if !same_basis(expected.as_ref(), current.as_ref()) {
+                    // A newer sync or mutation already updated this row; ignore stale failure.
+                    return Ok(());
+                }
+            }
 
-                db::query!(
-                    tx,
-                    "UPDATE plan_entitlements
-                     SET next_sync_at = {next_sync_at}
-                     WHERE user_id = {user_id}"
-                )
-                .update()
-                .await?;
+            let row = db::query!(
+                tx,
+                "UPDATE plan_entitlements
+                 SET sync_failures = CASE
+                         WHEN sync_failures < 2147483647 THEN sync_failures + 1
+                         ELSE sync_failures
+                     END,
+                     sync_failed_at = {now_secs},
+                     sync_error = {sanitized},
+                     updated_at = {now_ts}
+                 WHERE user_id = {user_id}
+                 RETURNING sync_failures"
+            )
+            .select_one()
+            .await?;
 
-                Ok(Ok(()))
-            })
-            .await;
+            let Some(row) = row else {
+                return Ok(());
+            };
+            let failures: i32 = row.try_get("sync_failures")?;
+            let delay = sync_backoff_secs(failures, base, max_backoff);
+            let next_sync_at = now_secs.saturating_add(delay);
+
+            db::query!(
+                tx,
+                "UPDATE plan_entitlements
+                 SET next_sync_at = {next_sync_at}
+                 WHERE user_id = {user_id}"
+            )
+            .update()
+            .await?;
+
+            Ok(())
+        })
+        .await;
 
         match tx_res {
-            Ok(inner) => inner,
-            Err(err) => Err(err.into()),
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let Some(domain_err) = err.downcast_ref::<SubscriptionsError>() {
+                    return Err(clone_subscriptions_err(domain_err));
+                }
+                Err(err.into())
+            }
         }
     }
 
@@ -447,8 +613,9 @@ impl SubscriptionService {
             let observed = match observe_gateway(gateway, &user_id, previous.as_ref()).await {
                 Ok(obs) => obs,
                 Err(err) => {
-                    if let Err(record_err) =
-                        self.record_sync_failure(&user_id, &err, now_secs).await
+                    if let Err(record_err) = self
+                        .record_sync_failure_if_basis(&user_id, previous.as_ref(), &err, now_secs)
+                        .await
                     {
                         tracing::error!(
                             user_id = %user_id,
@@ -468,51 +635,63 @@ impl SubscriptionService {
             let catalog = self.catalog.clone();
             let timings = self.timings;
 
-            let tx_res: Result<
-                Result<Option<Option<PlanEntitlementRecord>>, SubscriptionsError>,
-                laravel::Error,
-            > = db::transaction(async move |tx| {
-                // Serialize multi-instance PostgreSQL writers on existing entitlement rows before
-                // reading so optimistic basis checks observe committed updates cleanly.
-                if prev_for_tx.is_some() {
-                    db::query!(
-                        tx,
-                        "UPDATE plan_entitlements SET updated_at = updated_at WHERE user_id = {user_for_tx}"
-                    )
-                    .update()
-                    .await?;
-                }
-                let current = match find_entitlement_in_tx(tx, &user_for_tx).await {
-                    Ok(row) => row,
-                    Err(e) => return Ok(Err(e)),
-                };
-                if !same_basis(prev_for_tx.as_ref(), current.as_ref()) {
-                    return Ok(Ok(None));
-                }
-                let Some(patch) = next_entitlement_patch(
-                    current.as_ref(),
-                    &observed,
-                    &catalog,
-                    &timings,
-                    now_secs,
-                ) else {
-                    return Ok(Ok(Some(current)));
-                };
-                let base = current.unwrap_or_else(|| {
-                    PlanEntitlementRecord::with_plan(&user_for_tx, catalog.free_slug())
-                });
-                let updated = base.apply_patch(&patch);
-                if let Err(e) = upsert_entitlement_in_tx(tx, &updated).await {
-                    return Ok(Err(e));
-                }
-                Ok(Ok(Some(Some(updated))))
-            })
-            .await;
+            let tx_res: Result<Option<Option<PlanEntitlementRecord>>, laravel::Error> =
+                db::transaction(async move |tx| {
+                    // Serialize multi-instance PostgreSQL writers on existing entitlement rows before
+                    // reading so optimistic basis checks observe committed updates cleanly.
+                    if prev_for_tx.is_some() {
+                        db::query!(
+                            tx,
+                            "UPDATE plan_entitlements SET updated_at = updated_at WHERE user_id = {user_for_tx}"
+                        )
+                        .update()
+                        .await?;
+                    }
+                    let current = find_entitlement_in_tx(tx, &user_for_tx)
+                        .await
+                        .map_err(laravel::Error::from)?;
+                    if !same_basis(prev_for_tx.as_ref(), current.as_ref()) {
+                        return Ok(None);
+                    }
+                    let Some(patch) = next_entitlement_patch(
+                        current.as_ref(),
+                        &observed,
+                        &catalog,
+                        &timings,
+                        now_secs,
+                    ) else {
+                        return Ok(Some(current));
+                    };
+                    let was_absent = current.is_none();
+                    let base = current.unwrap_or_else(|| {
+                        PlanEntitlementRecord::with_plan(&user_for_tx, catalog.free_slug())
+                    });
+                    let updated = base.apply_patch(&patch);
+                    if was_absent {
+                        let inserted = insert_entitlement_if_absent_in_tx(tx, &updated)
+                            .await
+                            .map_err(laravel::Error::from)?;
+                        if !inserted {
+                            // Another writer created the row concurrently; retry against fresh basis.
+                            return Ok(None);
+                        }
+                    } else {
+                        upsert_entitlement_in_tx(tx, &updated)
+                            .await
+                            .map_err(laravel::Error::from)?;
+                    }
+                    Ok(Some(Some(updated)))
+                })
+                .await;
 
             let applied = match tx_res {
-                Ok(Ok(value)) => value,
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(e.into()),
+                Ok(value) => value,
+                Err(err) => {
+                    if let Some(domain_err) = err.downcast_ref::<SubscriptionsError>() {
+                        return Err(clone_subscriptions_err(domain_err));
+                    }
+                    return Err(err.into());
+                }
             };
 
             if let Some(final_record) = applied {
@@ -520,8 +699,8 @@ impl SubscriptionService {
             }
         }
 
-        // Row kept changing under concurrent updates; return latest state.
-        self.get_entitlement(&user_id).await
+        // Row kept changing under concurrent updates across all retries; do not report success.
+        Err(SubscriptionsError::SyncConflict)
     }
 
     /// Background reconciliation queue for accounts with a subscription or in-flight checkout
@@ -556,49 +735,79 @@ impl SubscriptionService {
         now_secs: i64,
     ) -> Result<RefreshReport, SubscriptionsError> {
         self.ensure_valid_config()?;
+        let deadline = Instant::now() + budget;
         let take = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let worker_count = concurrency.clamp(1, 32);
 
-        let rows = db::query!(
-            "SELECT user_id FROM plan_entitlements
-             WHERE (subscription_id IS NOT NULL OR checkout_pending_at IS NOT NULL OR checkout_id IS NOT NULL)
-               AND (next_sync_at IS NULL OR next_sync_at <= {now_secs})
-             ORDER BY
-               CASE WHEN next_sync_at IS NULL THEN 0 ELSE 1 END ASC,
-               next_sync_at ASC,
-               CASE WHEN synced_at IS NULL THEN 0 ELSE 1 END ASC,
-               synced_at ASC
-             LIMIT {take}"
+        // Atomically claim due accounts in a short DB transaction by advancing `next_sync_at`
+        // to an expiring lease timestamp so concurrent refresh jobs across instances do not
+        // duplicate provider requests for the same accounts.
+        let lease_secs = i64::try_from(budget.as_secs().max(30)).unwrap_or(60);
+        let claim_until = now_secs.saturating_add(lease_secs);
+
+        let claimed_users: Vec<String> = match tokio::time::timeout_at(
+            deadline,
+            db::transaction(async move |tx| {
+                let rows = db::query!(
+                    tx,
+                    "SELECT user_id FROM plan_entitlements
+                     WHERE (subscription_id IS NOT NULL OR checkout_pending_at IS NOT NULL OR checkout_id IS NOT NULL)
+                       AND (next_sync_at IS NULL OR next_sync_at <= {now_secs})
+                     ORDER BY
+                       CASE WHEN next_sync_at IS NULL THEN 0 ELSE 1 END ASC,
+                       next_sync_at ASC,
+                       CASE WHEN synced_at IS NULL THEN 0 ELSE 1 END ASC,
+                       synced_at ASC
+                     LIMIT {take}"
+                )
+                .select()
+                .await?;
+
+                let mut claimed = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let uid: String = row.try_get("user_id")?;
+                    let affected = db::query!(
+                        tx,
+                        "UPDATE plan_entitlements
+                         SET next_sync_at = {claim_until}
+                         WHERE user_id = {uid}
+                           AND (next_sync_at IS NULL OR next_sync_at <= {now_secs})"
+                    )
+                    .update()
+                    .await?;
+                    if affected == 1 {
+                        claimed.push(uid);
+                    }
+                }
+                Ok(claimed)
+            }),
         )
-        .select()
-        .await?;
+        .await
+        {
+            Ok(Ok(users)) => users,
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => return Ok(RefreshReport::default()),
+        };
 
-        let mut user_ids = Vec::with_capacity(rows.len());
-        for row in rows {
-            user_ids.push(row.try_get::<String>("user_id")?);
-        }
-
-        if user_ids.is_empty() {
+        if claimed_users.is_empty() {
             return Ok(RefreshReport::default());
         }
 
-        let started = Instant::now();
-        let queue = Arc::new(AsyncMutex::new(user_ids.into_iter()));
-        let total = {
-            let guard = queue.lock().await;
-            guard.len()
-        };
+        let total = claimed_users.len();
+        let queue = Arc::new(AsyncMutex::new(claimed_users.into_iter()));
         let synced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conflict_deferred = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let mut futures = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let queue = Arc::clone(&queue);
             let synced = Arc::clone(&synced);
             let failed = Arc::clone(&failed);
+            let conflict_deferred = Arc::clone(&conflict_deferred);
             futures.push(async move {
                 loop {
-                    if started.elapsed() >= budget {
+                    if Instant::now() >= deadline {
                         break;
                     }
                     let next_user = {
@@ -608,17 +817,49 @@ impl SubscriptionService {
                     let Some(user_id) = next_user else {
                         break;
                     };
-                    match self.sync_plan_at(&user_id, gateway, now_secs).await {
-                        Ok(_) => {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        self.sync_plan_at(&user_id, gateway, now_secs),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {
                             synced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        Err(err) => {
+                        Ok(Err(SubscriptionsError::SyncConflict)) => {
+                            conflict_deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _ = db::query!(
+                                "UPDATE plan_entitlements
+                                 SET next_sync_at = {now_secs}
+                                 WHERE user_id = {user_id} AND next_sync_at = {claim_until}"
+                            )
+                            .update()
+                            .await;
+                        }
+                        Ok(Err(err)) => {
                             failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             tracing::warn!(
                                 user_id = %user_id,
                                 error = %err,
                                 "background plan sync failed"
                             );
+                        }
+                        Err(_) => {
+                            failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            tracing::warn!(
+                                user_id = %user_id,
+                                "background plan sync exceeded refresh budget"
+                            );
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                self.record_sync_failure(
+                                    &user_id,
+                                    "plan sync exceeded refresh budget",
+                                    now_secs,
+                                ),
+                            )
+                            .await;
+                            break;
                         }
                     }
                 }
@@ -628,9 +869,28 @@ impl SubscriptionService {
         // Drive all workers concurrently on the current task without requiring `'static` on `gateway`.
         join_all_bounded(futures).await;
 
+        // Release claim leases for any users left unprocessed in the queue so the next tick
+        // picks them up immediately instead of waiting for lease expiry.
+        let remaining: Vec<String> = {
+            let mut guard = queue.lock().await;
+            guard.by_ref().collect()
+        };
+        for uid in remaining {
+            let _ = db::query!(
+                "UPDATE plan_entitlements
+                 SET next_sync_at = {now_secs}
+                 WHERE user_id = {uid} AND next_sync_at = {claim_until}"
+            )
+            .update()
+            .await;
+        }
+
         let synced_count = synced.load(std::sync::atomic::Ordering::Relaxed);
         let failed_count = failed.load(std::sync::atomic::Ordering::Relaxed);
-        let deferred = total.saturating_sub(synced_count + failed_count);
+        let conflict_count = conflict_deferred.load(std::sync::atomic::Ordering::Relaxed);
+        let deferred = total
+            .saturating_sub(synced_count + failed_count)
+            .max(conflict_count);
 
         Ok(RefreshReport {
             synced: synced_count,
@@ -680,6 +940,31 @@ impl SubscriptionService {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CreatedCheckout, CheckoutCreateError>>,
     {
+        self.reserve_checkout_idempotent_at(
+            user_id,
+            plan_slug,
+            now_secs,
+            None,
+            move |_idempotency_key| create(),
+        )
+        .await
+    }
+
+    /// Checkout reservation variant that provides a stable per-reservation idempotency key
+    /// (`chk:<user_id>:<plan_slug>:<pending_at>`) and optional provider timeout (mapping timeouts
+    /// to [`SubscriptionsError::CheckoutUncertain`] while preserving the reservation for recovery).
+    pub async fn reserve_checkout_idempotent_at<F, Fut>(
+        &self,
+        user_id: &str,
+        plan_slug: &str,
+        now_secs: i64,
+        create_timeout: Option<Duration>,
+        create: F,
+    ) -> Result<CheckoutReservationResult, SubscriptionsError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<CreatedCheckout, CheckoutCreateError>>,
+    {
         self.ensure_valid_config()?;
         let user_id = validate_owner_id(user_id)?;
         let plan_slug = plan_slug.trim();
@@ -698,82 +983,70 @@ impl SubscriptionService {
             let plan_for_tx = plan_slug.to_owned();
             let catalog = self.catalog.clone();
 
-            let tx_res: Result<Result<Option<String>, SubscriptionsError>, laravel::Error> =
-                db::transaction(async move |tx| {
-                    let now_ts = laravel::now().timestamp();
-                    let free_slug = catalog.free_slug();
+            let tx_res: Result<Option<String>, laravel::Error> = db::transaction(async move |tx| {
+                let now_ts = laravel::now().timestamp();
+                let free_slug = catalog.free_slug();
 
-                    // Ensure a row exists without clobbering concurrent state, then take a row
-                    // write lock via a no-op UPDATE before evaluating eligibility.
-                    db::query!(
-                        tx,
-                        "INSERT INTO plan_entitlements (user_id, plan, sync_failures, created_at, updated_at)
-                         VALUES ({user_for_tx}, {free_slug}, 0, {now_ts}, {now_ts})
-                         ON CONFLICT (user_id) DO NOTHING"
-                    )
-                    .insert()
-                    .await?;
+                lock_or_create_entitlement_row_in_tx(tx, &user_for_tx, free_slug)
+                    .await
+                    .map_err(laravel::Error::from)?;
 
-                    db::query!(
-                        tx,
-                        "UPDATE plan_entitlements SET updated_at = updated_at WHERE user_id = {user_for_tx}"
-                    )
-                    .update()
-                    .await?;
+                let access = find_entitlement_in_tx(tx, &user_for_tx)
+                    .await
+                    .map_err(laravel::Error::from)?;
 
-                    let access = match find_entitlement_in_tx(tx, &user_for_tx).await {
-                        Ok(row) => row,
-                        Err(e) => return Ok(Err(e)),
-                    };
-
-                    if let Some(ref existing) = access {
-                        if existing.subscription_id.is_some()
-                            || entitlement_state(Some(existing), &catalog, now_secs)
-                                != EntitlementState::Free
-                        {
-                            return Ok(Err(SubscriptionsError::AlreadySubscribed));
-                        }
-                        if let (Some(url), Some(expires_at)) =
-                            (&existing.checkout_url, existing.checkout_expires_at)
-                            && expires_at > now_secs
-                        {
-                            if existing.checkout_plan.as_deref() != Some(plan_for_tx.as_str()) {
-                                return Ok(Err(SubscriptionsError::CheckoutPlanConflict));
-                            }
-                            return Ok(Ok(Some(url.clone())));
-                        }
-                        if existing.checkout_pending_at.is_some() {
-                            return Ok(Err(SubscriptionsError::CheckoutPendingVerification));
-                        }
+                if let Some(ref existing) = access {
+                    if is_already_subscribed(existing, &catalog, now_secs) {
+                        return Err(SubscriptionsError::AlreadySubscribed.into());
                     }
-
-                    let reserved = db::query!(
-                        tx,
-                        "UPDATE plan_entitlements
-                         SET checkout_pending_at = {now_secs},
-                             checkout_plan = {plan_for_tx},
-                             checkout_id = NULL,
-                             checkout_url = NULL,
-                             checkout_expires_at = NULL,
-                             updated_at = {now_ts}
-                         WHERE user_id = {user_for_tx}
-                           AND subscription_id IS NULL
-                           AND checkout_pending_at IS NULL"
-                    )
-                    .update()
-                    .await?;
-
-                    if reserved != 1 {
-                        return Ok(Err(SubscriptionsError::CheckoutPendingVerification));
+                    if let (Some(url), Some(expires_at)) =
+                        (&existing.checkout_url, existing.checkout_expires_at)
+                        && expires_at > now_secs
+                    {
+                        if existing.checkout_plan.as_deref() != Some(plan_for_tx.as_str()) {
+                            return Err(SubscriptionsError::CheckoutPlanConflict.into());
+                        }
+                        return Ok(Some(url.clone()));
                     }
-                    Ok(Ok(None))
-                })
-                .await;
+                    if existing.checkout_pending_at.is_some() {
+                        return Err(SubscriptionsError::CheckoutPendingVerification.into());
+                    }
+                }
+
+                // Schedule immediate reconciliation (`next_sync_at = now_secs`) so the new
+                // reservation never inherits unrelated prior backoff from free-tier syncs.
+                let reserved = db::query!(
+                    tx,
+                    "UPDATE plan_entitlements
+                     SET checkout_pending_at = {now_secs},
+                         checkout_plan = {plan_for_tx},
+                         checkout_id = NULL,
+                         checkout_url = NULL,
+                         checkout_expires_at = NULL,
+                         next_sync_at = {now_secs},
+                         updated_at = {now_ts}
+                     WHERE user_id = {user_for_tx}
+                       AND subscription_id IS NULL
+                       AND checkout_pending_at IS NULL"
+                )
+                .update()
+                .await?;
+
+                if reserved != 1 {
+                    return Err(SubscriptionsError::CheckoutPendingVerification.into());
+                }
+                Ok(None)
+            })
+            .await;
 
             match tx_res {
-                Ok(Ok(url)) => url,
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(e.into()),
+                Ok(url) => url,
+                Err(err) => {
+                    if let Some(domain_err) = err.downcast_ref::<SubscriptionsError>() {
+                        return Err(clone_subscriptions_err(domain_err));
+                    }
+                    return Err(err.into());
+                }
             }
         };
 
@@ -781,8 +1054,20 @@ impl SubscriptionService {
             return Ok(CheckoutReservationResult { url, reused: true });
         }
 
+        let idempotency_key = format!("chk:{user_id}:{plan_slug}:{now_secs}");
+
         // Phase 2: Invoke external billing provider outside any DB transaction/lock.
-        let created = match create().await {
+        let create_result = match create_timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, create(idempotency_key)).await {
+                Ok(res) => res,
+                Err(_) => Err(CheckoutCreateError::Uncertain(
+                    "provider checkout creation timed out".into(),
+                )),
+            },
+            None => create(idempotency_key).await,
+        };
+
+        let created = match create_result {
             Ok(co) => co,
             Err(CheckoutCreateError::Rejected(reason)) => {
                 // Safe to clear ONLY our own reservation (`checkout_pending_at == now_secs`,
@@ -829,8 +1114,9 @@ impl SubscriptionService {
             }
         };
 
-        // Phase 3: Transition ONLY our own `Reserved -> Open` row with provider checkout metadata.
-        {
+        // Phase 3: Lock row, recheck full Phase-1 eligibility (including paid/grace entitlements
+        // without a subscription_id), and transition ONLY our own `Reserved -> Open` row.
+        let finalized = {
             let user_lock = self.user_locks.lock_for(&user_id);
             let _guard = user_lock.lock().await;
             let user_for_tx = user_id.clone();
@@ -840,9 +1126,48 @@ impl SubscriptionService {
             let checkout_url = created.url.clone();
             let expires_at = created.expires_at;
 
-            let tx_res: Result<Result<(), SubscriptionsError>, laravel::Error> =
+            let tx_res: Result<CheckoutReservationResult, laravel::Error> =
                 db::transaction(async move |tx| {
                     let now_ts = laravel::now().timestamp();
+                    db::query!(
+                        tx,
+                        "UPDATE plan_entitlements SET updated_at = updated_at WHERE user_id = {user_for_tx}"
+                    )
+                    .update()
+                    .await?;
+
+                    let current = find_entitlement_in_tx(tx, &user_for_tx)
+                        .await
+                        .map_err(laravel::Error::from)?;
+                    let Some(existing) = current else {
+                        return Err(SubscriptionsError::CheckoutPendingVerification.into());
+                    };
+
+                    if is_already_subscribed(&existing, &catalog, now_secs) {
+                        return Err(SubscriptionsError::AlreadySubscribed.into());
+                    }
+
+                    // If reconciliation already recovered the exact same checkout while `create()`
+                    // was awaiting the response, treat it as an idempotent success.
+                    if existing.checkout_id.as_deref() == Some(checkout_id.as_str())
+                        && existing.checkout_plan.as_deref() == Some(plan_for_tx.as_str())
+                        && existing
+                            .checkout_expires_at
+                            .is_some_and(|stored_exp| stored_exp > now_secs)
+                    {
+                        return Ok(CheckoutReservationResult {
+                            url: existing.checkout_url.unwrap_or(checkout_url),
+                            reused: true,
+                        });
+                    }
+
+                    if existing.checkout_id.is_some()
+                        || existing.checkout_pending_at != Some(now_secs)
+                        || existing.checkout_plan.as_deref() != Some(plan_for_tx.as_str())
+                    {
+                        return Err(SubscriptionsError::CheckoutPendingVerification.into());
+                    }
+
                     let updated = db::query!(
                         tx,
                         "UPDATE plan_entitlements
@@ -860,34 +1185,28 @@ impl SubscriptionService {
                     .await?;
 
                     if updated != 1 {
-                        let current = match find_entitlement_in_tx(tx, &user_for_tx).await {
-                            Ok(row) => row,
-                            Err(e) => return Ok(Err(e)),
-                        };
-                        if let Some(ref existing) = current
-                            && (existing.subscription_id.is_some()
-                                || entitlement_state(Some(existing), &catalog, now_secs)
-                                    != EntitlementState::Free)
-                        {
-                            return Ok(Err(SubscriptionsError::AlreadySubscribed));
-                        }
-                        return Ok(Err(SubscriptionsError::CheckoutPendingVerification));
+                        return Err(SubscriptionsError::CheckoutPendingVerification.into());
                     }
-                    Ok(Ok(()))
+
+                    Ok(CheckoutReservationResult {
+                        url: checkout_url,
+                        reused: false,
+                    })
                 })
                 .await;
 
             match tx_res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(e.into()),
+                Ok(res) => res,
+                Err(err) => {
+                    if let Some(domain_err) = err.downcast_ref::<SubscriptionsError>() {
+                        return Err(clone_subscriptions_err(domain_err));
+                    }
+                    return Err(err.into());
+                }
             }
-        }
+        };
 
-        Ok(CheckoutReservationResult {
-            url: created.url,
-            reused: false,
-        })
+        Ok(finalized)
     }
 
     /// Consumes account-wide hard-cap request quotas for `owner_id` across all API keys.
@@ -1103,8 +1422,8 @@ impl SubscriptionService {
         }
     }
 
-    /// Applies an [`EntitlementPatch`] directly inside a transaction (handy for webhook handlers
-    /// that already observed authoritative provider state).
+    /// Applies an [`EntitlementPatch`] directly inside a row-locked transaction (handy for webhook
+    /// handlers that already observed authoritative provider state).
     pub async fn apply_patch(
         &self,
         user_id: &str,
@@ -1117,25 +1436,33 @@ impl SubscriptionService {
         let patch = patch.clone();
         let free_slug = self.catalog.free_slug().to_owned();
 
-        let tx_res: Result<Result<PlanEntitlementRecord, SubscriptionsError>, laravel::Error> =
+        let tx_res: Result<PlanEntitlementRecord, laravel::Error> =
             db::transaction(async move |tx| {
-                let current = match find_entitlement_in_tx(tx, &user_id).await {
-                    Ok(row) => row,
-                    Err(e) => return Ok(Err(e)),
-                };
+                // Serialize multi-instance PostgreSQL writers before reading the row.
+                lock_or_create_entitlement_row_in_tx(tx, &user_id, &free_slug)
+                    .await
+                    .map_err(laravel::Error::from)?;
+                let current = find_entitlement_in_tx(tx, &user_id)
+                    .await
+                    .map_err(laravel::Error::from)?;
                 let base = current
                     .unwrap_or_else(|| PlanEntitlementRecord::with_plan(&user_id, &free_slug));
                 let updated = base.apply_patch(&patch);
-                if let Err(e) = upsert_entitlement_in_tx(tx, &updated).await {
-                    return Ok(Err(e));
-                }
-                Ok(Ok(updated))
+                upsert_entitlement_in_tx(tx, &updated)
+                    .await
+                    .map_err(laravel::Error::from)?;
+                Ok(updated)
             })
             .await;
 
         match tx_res {
-            Ok(inner) => inner,
-            Err(err) => Err(err.into()),
+            Ok(updated) => Ok(updated),
+            Err(err) => {
+                if let Some(domain_err) = err.downcast_ref::<SubscriptionsError>() {
+                    return Err(clone_subscriptions_err(domain_err));
+                }
+                Err(err.into())
+            }
         }
     }
 }
@@ -1176,7 +1503,7 @@ async fn observe_gateway<G: PlanGateway>(
     })
 }
 
-fn clone_subscriptions_err(err: &SubscriptionsError) -> SubscriptionsError {
+pub(crate) fn clone_subscriptions_err(err: &SubscriptionsError) -> SubscriptionsError {
     match err {
         SubscriptionsError::AlreadySubscribed => SubscriptionsError::AlreadySubscribed,
         SubscriptionsError::CheckoutPlanConflict => SubscriptionsError::CheckoutPlanConflict,
@@ -1202,6 +1529,7 @@ fn clone_subscriptions_err(err: &SubscriptionsError) -> SubscriptionsError {
             reset_at: *reset_at,
         },
         SubscriptionsError::ProviderError(msg) => SubscriptionsError::ProviderError(msg.clone()),
+        SubscriptionsError::SyncConflict => SubscriptionsError::SyncConflict,
         SubscriptionsError::InvalidInput(msg) => SubscriptionsError::InvalidInput(msg.clone()),
         SubscriptionsError::InvalidConfig(msg) => SubscriptionsError::InvalidConfig(msg.clone()),
         SubscriptionsError::Database => SubscriptionsError::Database,
